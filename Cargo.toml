@@ -16,7 +16,7 @@ rust-version = "1.98"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-wit-bindgen = "0.63"
+wit-bindgen = "0.64"
 
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }
