@@ -14,10 +14,11 @@ not Providers or Devices).
 
 **Real, configurable, production implementation.** `src/lib.rs` builds
 prefill and decode Execution Graphs through
-`magnetar:model-component-graph@1.14.0`'s `graph-builder` and `model-config`
-Capabilities (vendored under `wit/`), using `wit-bindgen`-generated
-bindings -- this crate never depends on `magnetar-runtime`'s Rust types,
-only the WIT contract. Compiles to a real Component via
+`magnetar:model-component-graph@1.20.0`'s `graph-builder` and `model-config`
+Capabilities, using the bindings of
+[`magnetar-component-api`](https://github.com/astorise/magnetar-component-api)
+(feature `v1_20`) -- this crate never depends on `magnetar-runtime`'s Rust
+types, only the WIT contract. Compiles to a real Component via
 `cargo build --target wasm32-unknown-unknown --release` followed by
 `wasm-tools component new`, and has been verified end to end against a
 real `GraphBuilderCapability`/`ModelConfigCapability` (a real,
@@ -96,6 +97,18 @@ configuration rather than fixed at compile time. It is wired into
 `magnetar-runtime`'s production generation path (task 11.5 in the earlier
 `reach-architecture-freeze-1` change) as the exclusive strict first-native
 graph source.
+
+## Expert priors
+
+The `expert-priors` export (1.20.0) serves an advisory ranking of every
+`(layer, expert)` pair of the active Model Instance, the most routed first, so
+that a Provider's cold expert cache can start with the pairs a conversation is
+likely to need. It never changes a result. The rankings are keyed by the
+checkpoint's shape (decoder layers and routed experts per layer) and are
+Strata's measured rankings, bundled unchanged under `data/strata/` with their
+MIT license: Qwen3.8-Flash-Next (48 x 512), the pruned Coder (48 x 256) and
+Qwen3.6-35B-A3B (40 x 256). A shape with no bundled ranking returns `none`.
+`src/expert_priors.rs` reads the files and its tests pin each one's checksum.
 
 ## Governing contract
 

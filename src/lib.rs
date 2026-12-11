@@ -1,5 +1,5 @@
 //! Production, configurable Qwen Model Component
-//! (`magnetar:model-component-graph@1.1.0`,
+//! (`magnetar:model-component-graph@1.20.0`,
 //! `implement-production-qwen-model-loading` task group 8).
 //!
 //! Builds prefill and decode Execution Graphs for whatever Qwen-compatible
@@ -22,19 +22,20 @@ pub mod qwen35_delta_reference;
 /// Standalone CPU reference for one Qwen3.5 linear-attention mixer.
 pub mod qwen35_mixer_reference;
 
-wit_bindgen::generate!({
-    path: "wit/model-component-graph.wit",
-    world: "model-component-graph-producer",
-});
+/// The advisory expert rankings served through `expert-priors`.
+pub mod expert_priors;
 
-use magnetar::model_component_graph::graph_builder::{
+use magnetar_component_api::v1_20::magnetar::model_component_graph::graph_builder::{
     Attribute, AttributeValue, GraphPhase, KvCacheRole, KvInvolvement, TensorShape, add_node,
     add_node_outputs, alias_weight_edge, begin_graph, declare_input, finish_graph, kv_resource,
     recurrent_input, recurrent_output, recurrent_resource, weight_edge,
 };
-use magnetar::model_component_graph::model_config::{
+use magnetar_component_api::v1_20::magnetar::model_component_graph::model_config::{
     self, ArchitectureConfig, GateActivation, HyperConnectionConfig, LinearAttentionConfig,
     MoeConfig, NgramEmbeddingConfig, TokenSelectionConfig,
+};
+use magnetar_component_api::v1_20::{
+    Guest, export, magnetar::model_component_graph::expert_popularity::ExpertRanking,
 };
 
 /// Qwen3.5's decoder forms (`model-config` 1.13.0, `support-qwen38-flash-next`),
@@ -1557,6 +1558,50 @@ impl Guest for Component {
             start_layer,
             end_layer,
         )
+    }
+
+    /// A prefill of `sequence_length` tokens after `cached_token_count`
+    /// committed ones: the decode builder's way of continuing a session (the
+    /// absolute first position, the pass's keys and values appended to the
+    /// KV cache, the recurrent states read and written through their
+    /// resources) with the prefill phase's sequence length. With zero cached
+    /// tokens it is `build_prefill_graph`'s graph that also appends to the
+    /// cache.
+    fn build_prefill_graph_with_history(sequence_length: u64, cached_token_count: u64) -> String {
+        build_graph(
+            GraphPhase::Prefill,
+            sequence_length,
+            cached_token_count,
+            true,
+        )
+    }
+
+    fn build_prefill_graph_segment_with_history(
+        sequence_length: u64,
+        cached_token_count: u64,
+        start_layer: u32,
+        end_layer: u32,
+    ) -> String {
+        build_graph_segment(
+            GraphPhase::Prefill,
+            sequence_length,
+            cached_token_count,
+            true,
+            start_layer,
+            end_layer,
+        )
+    }
+
+    fn expert_priors() -> Option<ExpertRanking> {
+        let layers = model_config::model_config().num_hidden_layers;
+        let experts = model_config::mixture_of_experts()?.experts;
+        let ranking = expert_priors::priors_for(layers, experts)?;
+        Some(ExpertRanking {
+            layers: ranking.layers,
+            experts_per_layer: ranking.experts_per_layer,
+            pairs: ranking.pairs,
+            source: ranking.source.to_string(),
+        })
     }
 }
 

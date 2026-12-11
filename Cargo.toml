@@ -16,7 +16,9 @@ rust-version = "1.98"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-wit-bindgen = "0.64"
+# The contract: pinned by commit while the crate is in development, and the
+# feature names the contract version this Component targets.
+magnetar-component-api = { git = "https://github.com/astorise/magnetar-component-api", rev = "26b5ab3ea2ef100d6ec63439972f29e8bea8c61a", features = ["v1_20"] }
 
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }
