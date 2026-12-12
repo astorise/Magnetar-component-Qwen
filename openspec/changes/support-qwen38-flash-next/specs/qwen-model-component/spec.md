@@ -35,3 +35,25 @@ The Qwen Component SHALL recognize `qwen4_exp` configurations. It SHALL refuse t
 
 - **WHEN** a `qwen4_exp` configuration is given to the Component
 - **THEN** it returns an unsupported-architecture error naming `qwen4_exp`, without emitting a partial graph
+
+### Requirement: Qwen serves expert rankings as advisory priors
+
+The Qwen Component SHALL export `expert-priors` (contract 1.20.0). For the active Model Instance it SHALL return the bundled ranking whose layer count and routed experts per layer equal the Instance's `model-config` (today 48 layers of 512 experts, 48 of 256 and 40 of 256), ordered from the most routed pair to the least, with every `(layer, expert)` pair exactly once. The returned source SHALL name the origin of the ranking, the sha256 of the bundled file and its license. The Component SHALL return `none` for every other shape and for a configuration without a mixture of experts.
+
+The ranking is advisory. It SHALL NOT change the graphs the Component builds, the tensors they name or the tokens computed; it only orders which experts a Provider may make resident first. A bundled ranking SHALL NOT be edited in place: a ranking for another checkpoint, or a better one for the same shape, is a new file, and a damaged file SHALL be refused by the parser rather than served.
+
+#### Scenario: A bundled shape
+
+- **WHEN** the active configuration is 48 layers of 512 routed experts
+- **THEN** `expert-priors` returns 24,576 pairs, each pair of 48 by 512 once, hottest first
+- **AND** the source names Qwen3.8-Flash-Next, the sha256 of the bundled file and the MIT license of the project that measured it
+
+#### Scenario: A shape without a bundled ranking
+
+- **WHEN** the active configuration has a shape no bundled ranking covers, such as 48 layers of 128 experts, or no mixture of experts
+- **THEN** `expert-priors` returns `none`, and the graphs and the Model Instance behave as they did before the export existed
+
+#### Scenario: A damaged ranking file
+
+- **WHEN** a bundled file is truncated, has the wrong magic or version, or holds a pair outside its layers and experts
+- **THEN** the parser refuses it with a named error, and the Component's own tests fail
