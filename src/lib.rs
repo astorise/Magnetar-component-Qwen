@@ -17,12 +17,20 @@
 //! configuration for (Decision 7 -- "Qwen weight names and shapes become
 //! configuration-derived").
 
+// Package name `magnetar-component-Qwen` is intentionally preserved because
+// Magnetar's `downstream-nightly.yml` expects `magnetar_component_Qwen.wasm`.
+// Re-enable `non_snake_case` on submodules so internal items remain checked.
+#![allow(non_snake_case)]
+
 /// Standalone CPU reference for Qwen3.5's gated-delta recurrence.
+#[warn(non_snake_case)]
 pub mod qwen35_delta_reference;
 /// Standalone CPU reference for one Qwen3.5 linear-attention mixer.
+#[warn(non_snake_case)]
 pub mod qwen35_mixer_reference;
 
 /// The advisory expert rankings served through `expert-priors`.
+#[warn(non_snake_case)]
 pub mod expert_priors;
 
 use magnetar_component_api::v1_20::magnetar::model_component_graph::graph_builder::{
@@ -225,6 +233,14 @@ fn weight_tensor_name(layer: u64, suffix: &str) -> String {
     }
 }
 
+struct GraphContext<'a> {
+    config: &'a ArchitectureConfig,
+    variants: &'a Variants,
+    moe: Option<&'a MoeConfig>,
+    sequence_length: u64,
+    kv_append: bool,
+}
+
 /// Builds one pre-norm decoder layer, matching
 /// `magnetar_runtime::qwen_model_component::qwen_build_graph`'s per-layer
 /// node sequence exactly (RMSNorm, QKV matmul, RoPE, attention, output
@@ -233,70 +249,40 @@ fn weight_tensor_name(layer: u64, suffix: &str) -> String {
 /// Every dimension comes from `config`, queried once per
 /// `build-prefill-graph`/`build-decode-graph` call -- not a compiled-in
 /// constant.
-fn build_layer(
-    config: &ArchitectureConfig,
-    variants: &Variants,
-    moe: Option<&MoeConfig>,
-    layer: u64,
-    residual_in: &str,
-    token_ids: &str,
-    sequence_length: u64,
-    kv_append: bool,
-) -> String {
-    if let Some(hyper) = &variants.hyper {
-        return build_hyper_layer(
-            config,
-            variants,
-            moe,
-            hyper,
-            layer,
-            residual_in,
-            token_ids,
-            sequence_length,
-            kv_append,
-        );
+fn build_layer(ctx: &GraphContext<'_>, layer: u64, residual_in: &str, token_ids: &str) -> String {
+    if let Some(hyper) = &ctx.variants.hyper {
+        return build_hyper_layer(ctx, hyper, layer, residual_in, token_ids);
     }
     let prefix = format!("layer{layer}");
-    let hidden_size = config.hidden_size;
+    let hidden_size = ctx.config.hidden_size;
 
     let input_norm_weight = weight_edge(&weight_tensor_name(layer, "input_norm"));
     let normed = add_node(
         &format!("{prefix}.input_norm"),
         "rmsnorm",
         "Normalization",
-        &variants.norm(config.rms_norm_eps),
+        &ctx.variants.norm(ctx.config.rms_norm_eps),
         &[residual_in.to_string(), input_norm_weight],
-        &shape(vec![sequence_length, hidden_size]),
+        &shape(vec![ctx.sequence_length, hidden_size]),
         None,
     );
-    let attn_proj = if variants.is_linear(layer) {
-        build_linear_mixer(config, variants, layer, normed, sequence_length)
+    let attn_proj = if ctx.variants.is_linear(layer) {
+        build_linear_mixer(ctx, layer, normed)
     } else {
-        build_attention_block(config, variants, layer, normed, sequence_length, kv_append)
+        build_attention_block(ctx, layer, normed)
     };
-    finish_layer(
-        config,
-        variants,
-        moe,
-        layer,
-        residual_in,
-        attn_proj,
-        sequence_length,
-    )
+    finish_layer(ctx, layer, residual_in, attn_proj)
 }
 
 /// A full-attention layer's token mixer: the query, key and value
 /// projections (their biases and Qwen3.5's per-head norms and gate), RoPE,
 /// attention over the KV history and the output projection. `normed` is
 /// the block's input, `[sequence_length, hidden_size]`.
-fn build_attention_block(
-    config: &ArchitectureConfig,
-    variants: &Variants,
-    layer: u64,
-    normed: String,
-    sequence_length: u64,
-    kv_append: bool,
-) -> String {
+fn build_attention_block(ctx: &GraphContext<'_>, layer: u64, normed: String) -> String {
+    let config = ctx.config;
+    let variants = ctx.variants;
+    let sequence_length = ctx.sequence_length;
+    let kv_append = ctx.kv_append;
     let prefix = format!("layer{layer}");
     let hidden_size = config.hidden_size;
     let attention_head_count = config.num_attention_heads as u64;
@@ -346,13 +332,11 @@ fn build_attention_block(
             ],
         );
         let q = per_head_norm(
-            config,
-            variants,
+            ctx,
             &format!("{prefix}.q_norm"),
             halves[0].clone(),
             &weight_tensor_name(layer, "q_norm"),
             attention_head_count,
-            sequence_length,
         );
         (q, Some(halves[1].clone()))
     } else {
@@ -398,28 +382,19 @@ fn build_attention_block(
     };
     let k = if variants.gated_attention {
         per_head_norm(
-            config,
-            variants,
+            ctx,
             &format!("{prefix}.k_norm"),
             k,
             &weight_tensor_name(layer, "k_norm"),
             kv_head_count,
-            sequence_length,
         )
     } else {
         k
     };
-    let selected = variants.selection.as_ref().map(|selection| {
-        build_token_selection(
-            config,
-            variants,
-            selection,
-            layer,
-            normed.clone(),
-            sequence_length,
-            kv_append,
-        )
-    });
+    let selected = variants
+        .selection
+        .as_ref()
+        .map(|selection| build_token_selection(ctx, selection, layer, normed.clone()));
     let v_weight = weight_edge(&weight_tensor_name(layer, "v_proj"));
     let v_kv = kv_resource(layer, KvCacheRole::V);
     let v_kv_involvement = KvInvolvement {
@@ -587,15 +562,12 @@ fn build_attention_block(
 /// One gated residual over the streams `residual` (`[T, streams *
 /// hidden]`): the block's input `[T, hidden]` and, with `inject`, the
 /// weights the block's output is written back with `[T, streams]`.
-#[allow(clippy::too_many_arguments)]
 fn gated_residual(
-    config: &ArchitectureConfig,
-    variants: &Variants,
+    ctx: &GraphContext<'_>,
     hyper: &HyperConnectionConfig,
     node_id: &str,
     weights: &str,
     residual: &str,
-    sequence_length: u64,
     inject: bool,
 ) -> (String, Option<String>) {
     let weight = |part: &str| weight_edge(&format!("{weights}.{part}"));
@@ -605,20 +577,23 @@ fn gated_residual(
         weight("down"),
         weight("up"),
     ];
-    let mut outputs = vec![shape(vec![sequence_length, config.hidden_size])];
+    let mut outputs = vec![shape(vec![ctx.sequence_length, ctx.config.hidden_size])];
     if inject {
         inputs.push(weight("inject"));
-        outputs.push(shape(vec![sequence_length, u64::from(hyper.streams)]));
+        outputs.push(shape(vec![ctx.sequence_length, u64::from(hyper.streams)]));
     }
     let attributes = [
         attr(
             "hc_count",
             AttributeValue::Integer(i64::from(hyper.streams)),
         ),
-        attr("epsilon", AttributeValue::FloatValue(config.rms_norm_eps)),
+        attr(
+            "epsilon",
+            AttributeValue::FloatValue(ctx.config.rms_norm_eps),
+        ),
         attr(
             "weight_offset",
-            AttributeValue::FloatValue(variants.norm_offset),
+            AttributeValue::FloatValue(ctx.variants.norm_offset),
         ),
     ];
     let operator = if inject {
@@ -644,20 +619,17 @@ fn gated_residual(
 /// the end-token fill), gated by the streams and followed by a dilated
 /// depthwise convolution (its history is a recurrent state too). Returns
 /// the sum with `residual`.
-#[allow(clippy::too_many_arguments)]
 fn build_ngram_embedding(
-    config: &ArchitectureConfig,
-    variants: &Variants,
+    ctx: &GraphContext<'_>,
     hyper: &HyperConnectionConfig,
     ngram: &NgramEmbeddingConfig,
     layer: u64,
     residual: &str,
     token_ids: &str,
-    sequence_length: u64,
 ) -> String {
     let prefix = format!("layer{layer}");
     let integer = |name: &str, value: u64| attr(name, AttributeValue::Integer(value as i64));
-    let width = u64::from(hyper.streams) * config.hidden_size;
+    let width = u64::from(hyper.streams) * ctx.config.hidden_size;
     let context_len = u64::from(ngram.ngram_size) - 1;
     let state_len = u64::from(ngram.conv_kernel - 1) * u64::from(ngram.ngram_size);
     // Which n-gram embedding this is among the layers that have one.
@@ -674,7 +646,7 @@ fn build_ngram_embedding(
         &[
             integer("ngram_size", u64::from(ngram.ngram_size)),
             integer("heads_per_ngram", u64::from(ngram.heads_per_ngram)),
-            integer("vocab_size", config.vocabulary_size),
+            integer("vocab_size", ctx.config.vocabulary_size),
             integer("vocab_base", ngram.vocabulary_base),
             integer("layer_index", layer_index),
             integer("seed", ngram.seed),
@@ -686,7 +658,7 @@ fn build_ngram_embedding(
             weight_edge(&weight_tensor_name(layer, "ple.table")),
         ],
         &[
-            shape(vec![sequence_length, ngram.embedding_dim]),
+            shape(vec![ctx.sequence_length, ngram.embedding_dim]),
             shape(vec![context_len]),
         ],
     );
@@ -709,17 +681,20 @@ fn build_ngram_embedding(
         "LinearAlgebra",
         &[
             integer("hc_count", u64::from(hyper.streams)),
-            attr("epsilon", AttributeValue::FloatValue(config.rms_norm_eps)),
+            attr(
+                "epsilon",
+                AttributeValue::FloatValue(ctx.config.rms_norm_eps),
+            ),
             attr(
                 "weight_offset",
-                AttributeValue::FloatValue(variants.norm_offset),
+                AttributeValue::FloatValue(ctx.variants.norm_offset),
             ),
             integer("conv_kernel", u64::from(ngram.conv_kernel)),
             integer("conv_dilation", u64::from(ngram.ngram_size)),
         ],
         &inputs,
         &[
-            shape(vec![sequence_length, width]),
+            shape(vec![ctx.sequence_length, width]),
             shape(vec![width, state_len]),
         ],
     );
@@ -730,7 +705,7 @@ fn build_ngram_embedding(
         "Tensor",
         &[],
         &[residual.to_string(), added[0].clone()],
-        &shape(vec![sequence_length, width]),
+        &shape(vec![ctx.sequence_length, width]),
         None,
     )
 }
@@ -738,45 +713,32 @@ fn build_ngram_embedding(
 /// One Qwen4-Exp decoder layer: the token mixer (gated-delta or attention)
 /// and the mixture of experts, each reading a gated mix of the residual
 /// streams and written back into every stream. No decoder norms.
-#[allow(clippy::too_many_arguments)]
 fn build_hyper_layer(
-    config: &ArchitectureConfig,
-    variants: &Variants,
-    moe: Option<&MoeConfig>,
+    ctx: &GraphContext<'_>,
     hyper: &HyperConnectionConfig,
     layer: u64,
     residual_in: &str,
     token_ids: &str,
-    sequence_length: u64,
-    kv_append: bool,
 ) -> String {
     let prefix = format!("layer{layer}");
-    let moe = moe.expect("a Qwen4-Exp layer is a mixture of experts");
+    let moe = ctx.moe.expect("a Qwen4-Exp layer is a mixture of experts");
     // An n-gram embedding is added to every stream before the first block.
     let embedded;
-    let residual_in = match variants
+    let residual_in = match ctx
+        .variants
         .ngram
         .as_ref()
         .filter(|ngram| ngram.layers[layer as usize])
     {
         Some(ngram) => {
-            embedded = build_ngram_embedding(
-                config,
-                variants,
-                hyper,
-                ngram,
-                layer,
-                residual_in,
-                token_ids,
-                sequence_length,
-            );
+            embedded = build_ngram_embedding(ctx, hyper, ngram, layer, residual_in, token_ids);
             embedded.as_str()
         }
         None => residual_in,
     };
     let streams_shape = shape(vec![
-        sequence_length,
-        u64::from(hyper.streams) * config.hidden_size,
+        ctx.sequence_length,
+        u64::from(hyper.streams) * ctx.config.hidden_size,
     ]);
     let write_back = |name: &str, residual: &str, block: String, write: Option<String>| {
         add_node(
@@ -794,29 +756,25 @@ fn build_hyper_layer(
         )
     };
     let (mixed, write) = gated_residual(
-        config,
-        variants,
+        ctx,
         hyper,
         &format!("{prefix}.attn_hyper"),
         &format!("layers.{layer}.attn_hyper"),
         residual_in,
-        sequence_length,
         true,
     );
-    let mixer = if variants.is_linear(layer) {
-        build_linear_mixer(config, variants, layer, mixed, sequence_length)
+    let mixer = if ctx.variants.is_linear(layer) {
+        build_linear_mixer(ctx, layer, mixed)
     } else {
-        build_attention_block(config, variants, layer, mixed, sequence_length, kv_append)
+        build_attention_block(ctx, layer, mixed)
     };
     let residual = write_back("attn", residual_in, mixer, write);
     let (mixed, write) = gated_residual(
-        config,
-        variants,
+        ctx,
         hyper,
         &format!("{prefix}.mlp_hyper"),
         &format!("layers.{layer}.mlp_hyper"),
         &residual,
-        sequence_length,
         true,
     );
     let experts = moe_mlp(
@@ -824,8 +782,8 @@ fn build_hyper_layer(
         layer,
         moe,
         mixed,
-        sequence_length,
-        config.hidden_size,
+        ctx.sequence_length,
+        ctx.config.hidden_size,
     );
     write_back("mlp", &residual, experts, write)
 }
@@ -833,17 +791,15 @@ fn build_hyper_layer(
 /// The rest of a decoder layer after its token mixer (attention or the
 /// linear mixer): residual, post-mixer norm, MLP, residual.
 fn finish_layer(
-    config: &ArchitectureConfig,
-    variants: &Variants,
-    moe: Option<&MoeConfig>,
+    ctx: &GraphContext<'_>,
     layer: u64,
     residual_in: &str,
     attn_proj: String,
-    sequence_length: u64,
 ) -> String {
     let prefix = format!("layer{layer}");
-    let hidden_size = config.hidden_size;
-    let intermediate_size = config.intermediate_size;
+    let hidden_size = ctx.config.hidden_size;
+    let intermediate_size = ctx.config.intermediate_size;
+    let sequence_length = ctx.sequence_length;
     let post_attn = add_node(
         &format!("{prefix}.residual1"),
         "residual-add",
@@ -859,13 +815,13 @@ fn finish_layer(
         &format!("{prefix}.post_attn_norm"),
         "rmsnorm",
         "Normalization",
-        &variants.norm(config.rms_norm_eps),
+        &ctx.variants.norm(ctx.config.rms_norm_eps),
         &[post_attn.clone(), post_attn_norm_weight],
         &shape(vec![sequence_length, hidden_size]),
         None,
     );
 
-    let mlp_out = match moe {
+    let mlp_out = match ctx.moe {
         None => dense_mlp(
             &prefix,
             layer,
@@ -898,39 +854,32 @@ fn finish_layer(
 /// Qwen3.5's per-head query/key RMSNorm (zero-centered when the decoder's
 /// norms are).
 fn per_head_norm(
-    config: &ArchitectureConfig,
-    variants: &Variants,
+    ctx: &GraphContext<'_>,
     node_id: &str,
     input: String,
     weight_name: &str,
     head_count: u64,
-    sequence_length: u64,
 ) -> String {
     head_norm(
-        config,
-        variants,
+        ctx,
         node_id,
         input,
         weight_name,
         head_count,
-        config.head_dimension,
-        sequence_length,
+        ctx.config.head_dimension,
     )
 }
 
 /// An RMSNorm over each of `head_count` heads of `head_dimension` values.
-#[allow(clippy::too_many_arguments)]
 fn head_norm(
-    config: &ArchitectureConfig,
-    variants: &Variants,
+    ctx: &GraphContext<'_>,
     node_id: &str,
     input: String,
     weight_name: &str,
     head_count: u64,
     head_dimension: u64,
-    sequence_length: u64,
 ) -> String {
-    let mut attributes = variants.norm(config.rms_norm_eps);
+    let mut attributes = ctx.variants.norm(ctx.config.rms_norm_eps);
     attributes.push(attr(
         "head_count",
         AttributeValue::Integer(head_count as i64),
@@ -945,7 +894,7 @@ fn head_norm(
         "Normalization",
         &attributes,
         &[input, weight_edge(weight_name)],
-        &shape(vec![sequence_length, head_count * head_dimension]),
+        &shape(vec![ctx.sequence_length, head_count * head_dimension]),
         None,
     )
 }
@@ -955,14 +904,15 @@ fn head_norm(
 /// per head and rotated, the raw key of each token joins the layer's index
 /// store, and `qsa-select` returns, per query, the positions it attends.
 fn build_token_selection(
-    config: &ArchitectureConfig,
-    variants: &Variants,
+    ctx: &GraphContext<'_>,
     selection: &TokenSelectionConfig,
     layer: u64,
     normed: String,
-    sequence_length: u64,
-    kv_append: bool,
 ) -> String {
+    let config = ctx.config;
+    let variants = ctx.variants;
+    let sequence_length = ctx.sequence_length;
+    let kv_append = ctx.kv_append;
     assert_eq!(selection.key_heads, 1, "the indexer has one key head");
     let prefix = format!("layer{layer}.indexer");
     let heads = u64::from(selection.heads);
@@ -985,14 +935,12 @@ fn build_token_selection(
         None,
     );
     let q = head_norm(
-        config,
-        variants,
+        ctx,
         &format!("{prefix}.q_norm"),
         q,
         &weight_tensor_name(layer, "index_q_norm"),
         heads,
         dim,
-        sequence_length,
     );
     let q = add_node(
         &format!("{prefix}.rope_q"),
@@ -1073,13 +1021,10 @@ fn build_token_selection(
 /// One Qwen3.5 gated-delta linear-attention mixer: a `gated-delta-mixer`
 /// node whose convolution (`conv`) and recurrent (`delta`) states are
 /// recurrent resources the Runtime keeps between steps. It has no KV.
-fn build_linear_mixer(
-    config: &ArchitectureConfig,
-    variants: &Variants,
-    layer: u64,
-    normed: String,
-    sequence_length: u64,
-) -> String {
+fn build_linear_mixer(ctx: &GraphContext<'_>, layer: u64, normed: String) -> String {
+    let config = ctx.config;
+    let variants = ctx.variants;
+    let sequence_length = ctx.sequence_length;
     let linear = variants
         .linear
         .as_ref()
@@ -1429,34 +1374,23 @@ fn build_graph_segment(
         )
     };
 
+    let ctx = GraphContext {
+        config: &config,
+        variants: &variants,
+        moe: moe.as_ref(),
+        sequence_length,
+        kv_append,
+    };
+
     for layer in start_layer as u64..end_layer as u64 {
-        hidden = build_layer(
-            &config,
-            &variants,
-            moe.as_ref(),
-            layer,
-            &hidden,
-            &token_ids,
-            sequence_length,
-            kv_append,
-        );
+        hidden = build_layer(&ctx, layer, &hidden, &token_ids);
     }
 
     if end_layer == config.num_hidden_layers {
         let hidden_final = match &variants.hyper {
             // The final mix of the streams feeds the LM head directly.
             Some(hyper) => {
-                gated_residual(
-                    &config,
-                    &variants,
-                    hyper,
-                    "final_hyper",
-                    "final_hyper",
-                    &hidden,
-                    sequence_length,
-                    false,
-                )
-                .0
+                gated_residual(&ctx, hyper, "final_hyper", "final_hyper", &hidden, false).0
             }
             None => {
                 let final_norm_weight = weight_edge("final_norm");
