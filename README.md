@@ -14,10 +14,10 @@ not Providers or Devices).
 
 **Real, configurable, production implementation.** `src/lib.rs` builds
 prefill and decode Execution Graphs through
-`magnetar:model-component-graph@1.20.0`'s `graph-builder` and `model-config`
+`magnetar:model-component-graph@1.21.0`'s `graph-builder` and `model-config`
 Capabilities, using the bindings of
 [`magnetar-component-api`](https://github.com/astorise/magnetar-component-api)
-(feature `v1_20`) -- this crate never depends on `magnetar-runtime`'s Rust
+(feature `v1_21`) -- this crate never depends on `magnetar-runtime`'s Rust
 types, only the WIT contract. Compiles to a real Component via
 `cargo build --target wasm32-unknown-unknown --release` followed by
 `wasm-tools component new`, and has been verified end to end against a
@@ -97,6 +97,18 @@ configuration rather than fixed at compile time. It is wired into
 `magnetar-runtime`'s production generation path (task 11.5 in the earlier
 `reach-architecture-freeze-1` change) as the exclusive strict first-native
 graph source.
+
+Contract `1.21.0` adds `build-extend-graph(cached_token_count,
+sequence_length)`: a decode-phase graph that extends the committed cache
+with `sequence_length` new token positions, for speculative decoding and
+multi-token prediction (MTP). The cached count comes first, the length
+second. A length of 1 is `build-decode-graph` exactly -- both entry points
+derive their graph arguments from one shared pure helper, which host unit
+tests pin (phase, sequence length, position offset, KV append) against
+independently written expected values. A longer length reads the same
+committed recurrent and KV state and appends the new positions. The
+evidence here is those host unit tests only: no Runtime dispatch, GPU or
+Provider attention behavior is claimed.
 
 ## Expert priors
 
