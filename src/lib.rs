@@ -1,5 +1,5 @@
 //! Production, configurable Qwen Model Component
-//! (`magnetar:model-component-graph@1.20.0`,
+//! (`magnetar:model-component-graph@1.21.0`,
 //! `implement-production-qwen-model-loading` task group 8).
 //!
 //! Builds prefill and decode Execution Graphs for whatever Qwen-compatible
@@ -33,16 +33,16 @@ pub mod qwen35_mixer_reference;
 #[warn(non_snake_case)]
 pub mod expert_priors;
 
-use magnetar_component_api::v1_20::magnetar::model_component_graph::graph_builder::{
+use magnetar_component_api::v1_21::magnetar::model_component_graph::graph_builder::{
     Attribute, AttributeValue, GraphPhase, KvCacheRole, KvInvolvement, TensorShape, add_node,
     add_node_outputs, alias_weight_edge, begin_graph, declare_input, finish_graph, kv_resource,
     recurrent_input, recurrent_output, recurrent_resource, weight_edge,
 };
-use magnetar_component_api::v1_20::magnetar::model_component_graph::model_config::{
+use magnetar_component_api::v1_21::magnetar::model_component_graph::model_config::{
     self, ArchitectureConfig, GateActivation, HyperConnectionConfig, LinearAttentionConfig,
     MoeConfig, NgramEmbeddingConfig, TokenSelectionConfig,
 };
-use magnetar_component_api::v1_20::{
+use magnetar_component_api::v1_21::{
     Guest, export, magnetar::model_component_graph::expert_popularity::ExpertRanking,
 };
 
@@ -1453,6 +1453,23 @@ fn build_graph(
     )
 }
 
+/// The shared decode-pass arguments every decode-phase entry point builds
+/// from, as one pure function of the committed cached token count and the
+/// pass's own sequence length: the decode phase, the sequence length, the
+/// absolute first position (the committed count) and KV append. Both
+/// `build_decode_graph` and `build_extend_graph` go through this helper,
+/// so `build_extend_graph(cached_token_count, 1)` is
+/// `build_decode_graph(cached_token_count)` source-identical by
+/// construction, not merely output-equivalent.
+fn decode_pass(cached_token_count: u64, sequence_length: u64) -> (GraphPhase, u64, u64, bool) {
+    (
+        GraphPhase::Decode,
+        sequence_length,
+        cached_token_count,
+        true,
+    )
+}
+
 struct Component;
 
 impl Guest for Component {
@@ -1461,7 +1478,21 @@ impl Guest for Component {
     }
 
     fn build_decode_graph(cached_token_count: u64) -> String {
-        build_graph(GraphPhase::Decode, 1, cached_token_count, true)
+        let (phase, sequence_length, position_offset, kv_append) =
+            decode_pass(cached_token_count, 1);
+        build_graph(phase, sequence_length, position_offset, kv_append)
+    }
+
+    /// Extends the committed cache with `sequence_length` new token
+    /// positions, for speculative decoding and multi-token prediction: the
+    /// decode phase at the absolute first position `cached_token_count`,
+    /// appending the pass's keys and values to the KV cache. The committed
+    /// count comes first, the sequence length second; a length of 1 is
+    /// `build_decode_graph` exactly (see `decode_pass`).
+    fn build_extend_graph(cached_token_count: u64, sequence_length: u64) -> String {
+        let (phase, sequence_length, position_offset, kv_append) =
+            decode_pass(cached_token_count, sequence_length);
+        build_graph(phase, sequence_length, position_offset, kv_append)
     }
 
     fn build_prefill_graph_segment(
@@ -1540,3 +1571,35 @@ impl Guest for Component {
 }
 
 export!(Component);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `build_extend_graph(c, 1)` must be `build_decode_graph(c)`: the
+    /// decode phase, a one-token pass whose absolute first position is the
+    /// committed count, appending to the KV cache. The expected values are
+    /// written out independently of the helper's implementation, and no
+    /// host import is called (these run natively).
+    #[test]
+    fn decode_pass_length_one_is_the_decode_graph_pass() {
+        let (phase, sequence_length, position_offset, kv_append) = decode_pass(7, 1);
+        assert!(matches!(phase, GraphPhase::Decode));
+        assert_eq!(sequence_length, 1);
+        assert_eq!(position_offset, 7);
+        assert!(kv_append);
+    }
+
+    /// A multi-token extend keeps the decode phase, takes the committed
+    /// count as the absolute first position and the new length second, and
+    /// appends -- pinning the parameter order (count first, length
+    /// second), the phase and the append flag against accidental swaps.
+    #[test]
+    fn decode_pass_multi_token_extends_the_committed_cache() {
+        let (phase, sequence_length, position_offset, kv_append) = decode_pass(41, 4);
+        assert!(matches!(phase, GraphPhase::Decode));
+        assert_eq!(sequence_length, 4);
+        assert_eq!(position_offset, 41);
+        assert!(kv_append);
+    }
+}
